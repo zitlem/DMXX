@@ -113,6 +113,75 @@ class ArtNetProtocol(asyncio.DatagramProtocol):
         pass
 
 
+class _SharedArtNetListener(asyncio.DatagramProtocol):
+    """One UDP socket per (bind_ip, port), shared by every Art-Net input.
+
+    Linux delivers a unicast datagram to only one of several sockets bound to the
+    same port, so each input having its own socket starves all but one of them.
+    """
+
+    _listeners: Dict[tuple, '_SharedArtNetListener'] = {}
+
+    def __init__(self, key: tuple):
+        self.key = key
+        self.transport = None
+        self.subscribers: List[ArtNetProtocol] = []
+
+    @classmethod
+    async def subscribe(cls, bind_ip: str, port: int,
+                        protocol: 'ArtNetProtocol') -> '_SharedArtNetListener':
+        key = (bind_ip, port)
+        listener = cls._listeners.get(key)
+        if listener is None:
+            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
+            try:
+                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+                try:
+                    sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
+                except (AttributeError, OSError):
+                    pass  # Windows doesn't have SO_REUSEPORT
+                sock.bind(key)
+                sock.setblocking(False)
+            except OSError:
+                sock.close()
+                raise
+
+            # Register before awaiting, so a concurrent start reuses this socket
+            listener = cls._listeners[key] = cls(key)
+            listener.subscribers.append(protocol)
+            try:
+                listener.transport, _ = await asyncio.get_event_loop().create_datagram_endpoint(
+                    lambda: listener, sock=sock
+                )
+            except Exception:
+                cls._listeners.pop(key, None)
+                sock.close()
+                raise
+        else:
+            listener.subscribers.append(protocol)
+        return listener
+
+    def unsubscribe(self, protocol: 'ArtNetProtocol') -> None:
+        if protocol in self.subscribers:
+            self.subscribers.remove(protocol)
+        if not self.subscribers:
+            self._listeners.pop(self.key, None)
+            if self.transport:
+                self.transport.close()
+
+    def datagram_received(self, data, addr):
+        for protocol in list(self.subscribers):
+            try:
+                protocol.datagram_received(data, addr)
+            except Exception:
+                logger.exception(
+                    f"Universe {protocol.input_handler.universe_id}: Art-Net input failed")
+
+    def error_received(self, exc):
+        for protocol in self.subscribers:
+            protocol.error_received(exc)
+
+
 class ArtNetInput(DMXInput):
     """Art-Net protocol input listener."""
 
@@ -122,7 +191,7 @@ class ArtNetInput(DMXInput):
 
     def __init__(self, universe_id: int, config: dict, callback: Callable[[int, List[int]], None]):
         super().__init__(universe_id, config, callback)
-        self._transport = None
+        self._listener = None
         self._protocol = None
         self._packets_received = 0
         self._last_sequence = -1
@@ -140,23 +209,8 @@ class ArtNetInput(DMXInput):
             self._ignore_ip_filter = self.config.get("ignore_ip", "").strip()
             self._ignore_self = self.config.get("ignore_self", False)
 
-            loop = asyncio.get_event_loop()
-
-            # Create socket manually for cross-platform compatibility
-            # Windows doesn't support reuse_port parameter in create_datagram_endpoint
-            sock = socket.socket(socket.AF_INET, socket.SOCK_DGRAM, socket.IPPROTO_UDP)
-            sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-            try:
-                sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEPORT, 1)
-            except (AttributeError, OSError):
-                pass  # Windows doesn't have SO_REUSEPORT
-            sock.bind((bind_ip, port))
-            sock.setblocking(False)
-
-            self._transport, self._protocol = await loop.create_datagram_endpoint(
-                lambda: ArtNetProtocol(self),
-                sock=sock
-            )
+            self._protocol = ArtNetProtocol(self)
+            self._listener = await _SharedArtNetListener.subscribe(bind_ip, port, self._protocol)
 
             self._running = True
             filter_parts = []
@@ -183,9 +237,9 @@ class ArtNetInput(DMXInput):
 
         self._running = False
 
-        if self._transport:
-            self._transport.close()
-            self._transport = None
+        if self._listener:
+            self._listener.unsubscribe(self._protocol)
+            self._listener = None
             self._protocol = None
 
         logger.info(f"Universe {self.universe_id}: Art-Net input stopped (received {self._packets_received} packets)")

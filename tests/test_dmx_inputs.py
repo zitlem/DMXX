@@ -1,4 +1,6 @@
 """Tests for DMX input packet parsing, filtering and the input factory."""
+import socket
+import asyncio
 import struct
 
 import pytest
@@ -362,3 +364,36 @@ def test_get_local_ips_never_raises():
     ips = dmx_inputs._get_local_ips()
     assert isinstance(ips, set)
     assert "127.0.0.1" in ips
+
+
+# ---------------------------------------------------------------------------
+# Several universes on one Art-Net port
+# ---------------------------------------------------------------------------
+@pytest.mark.asyncio
+async def test_artnet_inputs_sharing_a_port_each_receive_unicast():
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as probe:
+        probe.bind(("127.0.0.1", 0))
+        port = probe.getsockname()[1]
+    got = []
+    inputs = [
+        ArtNetInput(n, {"bind_ip": "127.0.0.1", "port": port, "artnet_universe": n},
+                    lambda universe, channels: got.append((universe, channels[0])))
+        for n in (1, 2)
+    ]
+    for inp in inputs:
+        assert await inp.start()
+
+    with socket.socket(socket.AF_INET, socket.SOCK_DGRAM) as sender:
+        sender.sendto(make_artnet_packet(1, [11]), ("127.0.0.1", port))
+        sender.sendto(make_artnet_packet(2, [22]), ("127.0.0.1", port))
+        await asyncio.sleep(0.1)
+        assert sorted(got) == [(1, 11), (2, 22)]
+
+        # Stopping one universe must leave the other listening
+        await inputs[0].stop()
+        got.clear()
+        sender.sendto(make_artnet_packet(2, [33]), ("127.0.0.1", port))
+        await asyncio.sleep(0.1)
+        assert got == [(2, 33)]
+
+    await inputs[1].stop()
