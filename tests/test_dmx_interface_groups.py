@@ -674,3 +674,22 @@ def test_the_reference_covers_the_saturation_and_lightness_extremes():
     samples = load_reference()
     assert {s["s"] for s in samples} >= {0, 100}
     assert {s["l"] for s in samples} >= {0, 100}
+
+
+def test_restored_group_level_leaves_channels_and_merges_on_the_next_move(dmx1):
+    for group_id, name in ((1, "all"), (2, "one")):
+        dmx1.add_group({
+            "id": group_id, "name": name, "mode": "proportional", "enabled": True,
+            "members": [{"universe_id": 1, "channel": 5, "base_value": 255}],
+        })
+    dmx1.apply_group_direct(1, 250)  # stale level from before the recall
+    dmx1.set_channels_silent(1, {5: 141})
+
+    dmx1.restore_group_level(1, 141)
+    dmx1.restore_group_level(2, 100)
+
+    assert dmx1.get_channel(1, 5) == 141
+    dmx1.apply_group_direct(2, 0)
+    assert dmx1.get_channel(1, 5) == 141
+    dmx1.apply_group_direct(1, 0)
+    assert dmx1.get_channel(1, 5) == 0

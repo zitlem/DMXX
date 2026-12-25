@@ -1589,6 +1589,34 @@ class DMXInterface:
 
         return 0
 
+    @staticmethod
+    def _member_output(group: dict, member: dict, master_value: int) -> int:
+        """What a follow or proportional group drives a member to."""
+        if group["mode"] == "follow":
+            return master_value
+        return round((member.get("base_value", 255) * master_value) / 255)
+
+    def restore_group_level(self, group_id: int, master_value: int) -> None:
+        """Set a group's master from a scene without writing its members.
+
+        The scene already holds the channel values. What the group drives is
+        still recorded, so the next group move merges against the recalled look.
+        """
+        group = self._groups.get(group_id)
+        if not group:
+            return
+        group["master_value"] = master_value
+        if group.get("mode") == "color_mixer" or not group.get("enabled", True):
+            return
+        for member in group.get("members", []):
+            if member.get("target_type", "channel") != "channel":
+                continue
+            ch_key = (member.get("universe_id"), member.get("channel"))
+            if None in ch_key:
+                continue
+            contributions = self._group_contributions.setdefault(ch_key, {})
+            contributions[group_id] = self._member_output(group, member, master_value)
+
     def _apply_group(self, group_id: int, master_value: int) -> None:
         """Apply master value to all group members using HTP merge.
 
@@ -1668,11 +1696,7 @@ class DMXInterface:
         for member in group.get("members", []):
             target_type = member.get("target_type", "channel")
 
-            if group["mode"] == "follow":
-                output_value = master_value
-            else:  # proportional
-                base_value = member.get("base_value", 255)
-                output_value = round((base_value * master_value) / 255)
+            output_value = self._member_output(group, member, master_value)
 
             # Handle different target types
             if target_type == "universe_master":

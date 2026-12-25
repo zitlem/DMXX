@@ -273,8 +273,7 @@ async def trigger_scene(
             if group:
                 group.master_value = gv.master_value
                 # Update runtime group master value (without applying to members)
-                if gv.group_id in dmx_interface._groups:
-                    dmx_interface._groups[gv.group_id]["master_value"] = gv.master_value
+                dmx_interface.restore_group_level(gv.group_id, gv.master_value)
                 # If physical master, set the channel but skip group member application
                 if group.master_universe and group.master_channel:
                     dmx_interface.set_channel(group.master_universe, group.master_channel, gv.master_value, source="remote_api", _from_group=True)

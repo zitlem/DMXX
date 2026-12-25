@@ -56,20 +56,38 @@ async def _recall_scene_from_midi(scene_id: int, velocity: int):
         scene_id: Scene ID to recall
         velocity: MIDI velocity (0-127), can be used for fade time
     """
-    from .database import get_db, Scene
+    from .database import get_db, Scene, Group
     from sqlalchemy.orm import joinedload
 
     # Create a new database session for this async task
     db = next(get_db())
     try:
-        scene = db.query(Scene).options(joinedload(Scene.values)).filter(Scene.id == scene_id).first()
+        scene = db.query(Scene).options(
+            joinedload(Scene.values), joinedload(Scene.group_values)
+        ).filter(Scene.id == scene_id).first()
         if not scene:
             logger.warning(f"MIDI scene recall: Scene {scene_id} not found")
             return
 
         # Apply scene values (instant recall from MIDI)
+        # A scene with group levels restores them itself, so its values must not
+        # also trigger the groups mastered by those channels.
         for sv in scene.values:
-            dmx_interface.set_channel(sv.universe_id, sv.channel, sv.value, source="midi_scene")
+            dmx_interface.set_channel(sv.universe_id, sv.channel, sv.value, source="midi_scene",
+                                      _from_group=bool(scene.group_values))
+
+        for gv in scene.group_values:
+            group = db.query(Group).filter(Group.id == gv.group_id).first()
+            if not group:
+                continue
+            group.master_value = gv.master_value
+            dmx_interface.restore_group_level(gv.group_id, gv.master_value)
+            if group.master_universe and group.master_channel:
+                dmx_interface.set_channel(group.master_universe, group.master_channel, gv.master_value,
+                                          source="midi_scene", _from_group=True)
+        db.commit()
+        for gv in scene.group_values:
+            await manager.broadcast_group_value_changed(gv.group_id, gv.master_value)
 
         # Broadcast active scene change
         await manager.broadcast({

@@ -626,7 +626,7 @@ async def recall_scene(
 
                 # Update runtime group
                 if gv.group_id in dmx_interface._groups:
-                    dmx_interface._groups[gv.group_id]["master_value"] = gv.master_value
+                    dmx_interface.restore_group_level(gv.group_id, gv.master_value)
                     # Restore color_state to runtime group
                     if gv.color_state_h is not None:
                         dmx_interface._groups[gv.group_id]["color_state"] = {
