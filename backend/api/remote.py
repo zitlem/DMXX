@@ -256,9 +256,7 @@ async def trigger_scene(
 
     # Apply transition
     if scene.transition_type == "instant" or scene.duration <= 0:
-        for uid, channels in filtered_values.items():
-            if channels:  # Only apply if there are channels to set
-                dmx_interface.set_channels(uid, channels)
+        await apply_fade(filtered_values, 0)
     elif scene.transition_type == "fade":
         await apply_fade(filtered_values, scene.duration, crossfade=False)
     elif scene.transition_type == "crossfade":
@@ -274,8 +272,10 @@ async def trigger_scene(
                 group.master_value = gv.master_value
                 # Update runtime group master value (without applying to members)
                 dmx_interface.restore_group_level(gv.group_id, gv.master_value)
-                # If physical master, set the channel but skip group member application
-                if group.master_universe and group.master_channel:
+                # If physical master, set the channel but skip group member application.
+                # The scene's own value wins when it stores that channel too.
+                if group.master_universe and group.master_channel \
+                        and group.master_channel not in target_values.get(group.master_universe, {}):
                     dmx_interface.set_channel(group.master_universe, group.master_channel, gv.master_value, source="remote_api", _from_group=True)
                 # For virtual masters, we've already updated the runtime value above
         db.commit()

@@ -234,8 +234,25 @@ const canSaveBottomBarScene = computed(() => {
 watch(authenticated, (isAuth) => {
   if (isAuth) {
     setupAuthenticatedState()
+  } else {
+    wsManager.disconnect()
   }
 }, { immediate: true })
+
+// The live connection was refused. If the server is up and says the sign-in
+// is no longer valid, go to the login page instead of retrying forever.
+async function handleConnectFailed() {
+  try {
+    const response = await fetch('/api/auth/status', { headers: authStore.getAuthHeaders() })
+    if (!response.ok) return
+    const data = await response.json()
+    if (data.authenticated) return
+  } catch (e) {
+    return  // server unreachable - keep retrying
+  }
+  authStore.authenticated = false
+  router.push('/login')
+}
 
 async function setupAuthenticatedState() {
   // Connect WebSocket
@@ -252,6 +269,8 @@ async function setupAuthenticatedState() {
   wsManager.on('patches_changed', handlePatchesChanged)
   // Listen for fixture changes from other clients
   wsManager.on('fixtures_changed', handleFixturesChanged)
+  // Listen for a refused live connection (sign-in expired)
+  wsManager.on('connect_failed', handleConnectFailed)
 
   // Watch connection status
   if (checkConnectionInterval) clearInterval(checkConnectionInterval)
@@ -321,6 +340,7 @@ onUnmounted(() => {
   wsManager.off('scenes_changed', handleScenesChanged)
   wsManager.off('patches_changed', handlePatchesChanged)
   wsManager.off('fixtures_changed', handleFixturesChanged)
+  wsManager.off('connect_failed', handleConnectFailed)
   wsManager.disconnect()
 })
 

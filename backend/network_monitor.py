@@ -458,9 +458,9 @@ class NetworkMonitor:
             self._clients.discard(ws)
             self._subscribed_sources.pop(ws, None)
 
-    async def connect_client(self, websocket: WebSocket):
+    async def connect_client(self, websocket: WebSocket, subprotocol: Optional[str] = None):
         """Connect a new WebSocket client."""
-        await websocket.accept()
+        await websocket.accept(subprotocol=subprotocol)
         self._clients.add(websocket)
         self._subscribed_sources[websocket] = set()
 

@@ -527,11 +527,11 @@ def test_direct_midi_input_notifies_the_ui(dmx1, events):
     assert ui[0]["channels"] == [1]
 
 
-def test_direct_midi_input_is_blocked_by_blackout(dmx1):
+def test_direct_midi_input_stays_dark_during_blackout(dmx1):
     dmx1.blackout()
     dmx1._midi_input_values[0] = 200
     dmx1._apply_midi_direct_input({1})
-    assert dmx1.get_channel(1, 1) == 0
+    assert dmx1.get_scaled_values(1)[0] == 0
 
 
 def test_direct_midi_input_without_universes_is_safe(dmx):
@@ -564,14 +564,14 @@ def test_mapped_midi_input_can_drive_grandmasters(dmx12):
     assert dmx12.get_universe_grandmaster(2) == 22
 
 
-def test_mapped_midi_input_is_blocked_by_blackout(dmx12):
+def test_mapped_midi_input_stays_dark_during_blackout(dmx12):
     dmx12.set_channel_mapping([
         {"src_universe": 0, "src_channel": 1, "dst_universe": 2, "dst_channel": 5},
     ])
     dmx12.blackout()
     dmx12._midi_input_values[0] = 199
     dmx12._apply_midi_mapped_input({1})
-    assert dmx12.get_channel(2, 5) == 0
+    assert dmx12.get_scaled_values(2)[4] == 0
 
 
 def test_mapped_midi_input_skips_missing_universes(dmx1):

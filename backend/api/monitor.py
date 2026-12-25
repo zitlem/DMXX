@@ -3,7 +3,9 @@ Network Monitor API endpoints.
 Provides REST and WebSocket endpoints for monitoring Art-Net and sACN traffic.
 """
 from fastapi import APIRouter, WebSocket, WebSocketDisconnect, Depends
-from ..auth import get_current_user
+from sqlalchemy.orm import Session
+from ..auth import authenticate_websocket, get_current_user, ws_subprotocol
+from ..database import get_db
 from ..network_monitor import network_monitor
 
 router = APIRouter()
@@ -55,7 +57,7 @@ async def get_monitor_stats(user: dict = Depends(get_current_user)):
 
 
 @router.websocket("/ws")
-async def monitor_websocket(websocket: WebSocket):
+async def monitor_websocket(websocket: WebSocket, db: Session = Depends(get_db)):
     """
     WebSocket endpoint for real-time monitor updates.
 
@@ -71,7 +73,9 @@ async def monitor_websocket(websocket: WebSocket):
     - {"type": "subscribe_source", "source_key": str}
     - {"type": "unsubscribe_source", "source_key": str}
     """
-    await network_monitor.connect_client(websocket)
+    if not await authenticate_websocket(websocket, db):
+        return
+    await network_monitor.connect_client(websocket, ws_subprotocol(websocket))
     try:
         while True:
             data = await websocket.receive_json()

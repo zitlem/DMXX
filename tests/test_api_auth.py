@@ -106,10 +106,10 @@ def test_status_when_not_authenticated(client):
     assert set(body) == {"authenticated", "ip"}
 
 
-def test_status_reports_the_forwarded_client_ip(client):
+def test_status_does_not_believe_a_forged_ip(client):
     body = client.get("/api/auth/status",
                       headers={"X-Forwarded-For": "203.0.113.9"}).json()
-    assert body["ip"] == "203.0.113.9"
+    assert body["ip"] != "203.0.113.9"
 
 
 # ---------------------------------------------------------------------------
@@ -117,6 +117,14 @@ def test_status_reports_the_forwarded_client_ip(client):
 # ---------------------------------------------------------------------------
 def test_whitelist_is_empty_initially(client):
     assert client.get("/api/auth/whitelist").json() == {"whitelist": []}
+
+
+def test_the_whitelist_requires_admin(viewer_client, db_session):
+    assert viewer_client.get("/api/auth/whitelist").status_code == 403
+    assert viewer_client.post("/api/auth/whitelist",
+                              json={"ip_address": "10.0.0.1"}).status_code == 403
+    assert viewer_client.delete("/api/auth/whitelist/10.0.0.1").status_code == 403
+    assert db_session.query(IPWhitelist).count() == 0
 
 
 def test_add_to_the_whitelist(client, db_session):

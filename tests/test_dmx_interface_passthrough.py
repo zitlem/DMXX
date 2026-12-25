@@ -403,21 +403,25 @@ def test_mapped_ui_notification_targets_the_destination_fader(dmx12, events):
     assert ui[0]["values"][0] == -1
 
 
-def test_blackout_blocks_passthrough(dmx1):
+def test_passthrough_stays_dark_until_blackout_is_released(dmx1):
     configure_input(dmx1, 1)
     dmx1.blackout()
     dmx1._on_input_received(1, frame(**{"1": 200}))
-    assert dmx1.get_channel(1, 1) == 0
+    assert dmx1.get_scaled_values(1)[0] == 0
+    dmx1.release_blackout()
+    assert dmx1.get_scaled_values(1)[0] == 200
 
 
-def test_blackout_blocks_mapped_passthrough(dmx12):
+def test_mapped_passthrough_stays_dark_until_blackout_is_released(dmx12):
     configure_input(dmx12, 1)
     dmx12.set_channel_mapping([
         {"src_universe": 1, "src_channel": 1, "dst_universe": 2, "dst_channel": 7},
     ])
     dmx12.blackout()
     dmx12._on_input_received(1, frame(**{"1": 200}))
-    assert dmx12.get_channel(2, 7) == 0
+    assert dmx12.get_scaled_values(2)[6] == 0
+    dmx12.release_blackout()
+    assert dmx12.get_scaled_values(2)[6] == 200
 
 
 # ---------------------------------------------------------------------------

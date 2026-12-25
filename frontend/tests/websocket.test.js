@@ -12,8 +12,9 @@ class FakeWebSocket {
   static CLOSED = 3
   static instances = []
 
-  constructor(url) {
+  constructor(url, protocols) {
     this.url = url
+    this.protocols = protocols
     this.readyState = FakeWebSocket.CONNECTING
     this.sent = []
     this.closeCalls = 0
@@ -80,6 +81,7 @@ function connectOpen() {
 
 beforeEach(() => {
   FakeWebSocket.instances = []
+  localStorage.removeItem('dmxx_token')
   vi.stubGlobal('WebSocket', FakeWebSocket)
   vi.useFakeTimers()
   resetManager()
@@ -110,6 +112,38 @@ describe('connection lifecycle', () => {
       value: original,
       configurable: true
     })
+  })
+
+  it('sends the stored token, outside the url', () => {
+    localStorage.setItem('dmxx_token', 'abc.def.ghi')
+    wsManager.connect()
+    const socket = FakeWebSocket.instances.at(-1)
+    expect(socket.protocols).toEqual(['dmxx', 'abc.def.ghi'])
+    expect(socket.url).not.toContain('abc')
+  })
+
+  it('offers no protocol without a token', () => {
+    wsManager.connect()
+    expect(FakeWebSocket.instances.at(-1).protocols).toBeUndefined()
+  })
+
+  it('reports a connection that never opened, but not a dropped one', () => {
+    const failed = vi.fn()
+    wsManager.on('connect_failed', failed)
+
+    connectOpen().serverClose()
+    expect(failed).not.toHaveBeenCalled()
+
+    wsManager.connect()
+    FakeWebSocket.instances.at(-1).serverClose()
+    expect(failed).toHaveBeenCalledTimes(1)
+  })
+
+  it('does not reconnect when the close event follows a disconnect', () => {
+    const socket = connectOpen()
+    wsManager.disconnect()
+    socket.serverClose()
+    expect(wsManager.reconnectTimeout).toBeNull()
   })
 
   it('marks itself connected and asks for initial values on open', () => {

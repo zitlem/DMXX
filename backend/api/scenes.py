@@ -7,7 +7,7 @@ from pydantic import BaseModel
 from sqlalchemy.orm import Session, joinedload
 from sqlalchemy import func
 from ..database import get_db, Scene, SceneValue, SceneGroupValue, SceneMasterValue, Setting, Group, Universe
-from ..auth import get_current_user
+from ..auth import can_use_scene, get_current_user, require_scene_access
 from ..dmx_interface import dmx_interface
 from ..websocket_manager import manager
 
@@ -122,9 +122,7 @@ async def list_scenes(
     ).order_by(Scene.position).all()
 
     # Filter by allowed_scenes if user is not admin and has restrictions
-    allowed_scenes = user.get("allowed_scenes")
-    if not user.get("is_admin") and allowed_scenes and len(allowed_scenes) > 0:
-        scenes = [s for s in scenes if s.id in allowed_scenes]
+    scenes = [s for s in scenes if can_use_scene(user, s.id)]
 
     return {"scenes": [scene_to_dict(s) for s in scenes]}
 
@@ -150,7 +148,11 @@ async def reorder_scenes(
 
 
 @router.get("/{scene_id}")
-async def get_scene(scene_id: int, db: Session = Depends(get_db)):
+async def get_scene(
+    scene_id: int,
+    db: Session = Depends(get_db),
+    user: dict = Depends(require_scene_access())
+):
     """Get a specific scene."""
     scene = db.query(Scene).options(
         joinedload(Scene.values),
@@ -248,8 +250,9 @@ async def save_scene(
         db.add(scene_master_value)
 
     if request.include_universe_masters:
-        # Capture universe grandmasters only for selected universes (none if no selection)
-        universes_to_capture = request.universe_ids if request.universe_ids else []
+        # Capture grandmasters for the selected universes (None = all of them)
+        universes_to_capture = request.universe_ids if request.universe_ids is not None \
+            else list(dmx_interface.universes.keys())
         for uid in universes_to_capture:
             if uid in dmx_interface.universes:
                 universe_master = dmx_interface.get_universe_grandmaster(uid)
@@ -271,7 +274,7 @@ async def update_scene(
     scene_id: int,
     request: UpdateSceneRequest,
     db: Session = Depends(get_db),
-    user: dict = Depends(get_current_user)
+    user: dict = Depends(require_scene_access())
 ):
     """Update an existing scene."""
     scene = db.query(Scene).filter(Scene.id == scene_id).first()
@@ -336,7 +339,7 @@ async def update_scene_with_current(
     scene_id: int,
     request: Optional[UpdateCurrentRequest] = None,
     db: Session = Depends(get_db),
-    user: dict = Depends(get_current_user)
+    user: dict = Depends(require_scene_access())
 ):
     """Update scene with current fader values."""
     scene = db.query(Scene).filter(Scene.id == scene_id).first()
@@ -417,8 +420,9 @@ async def update_scene_with_current(
         db.add(scene_master_value)
 
     if include_universe_masters:
-        # Capture universe grandmasters only for selected universes (none if no selection)
-        master_universes = universe_ids if universe_ids else []
+        # Capture grandmasters for the selected universes (None = all of them)
+        master_universes = universe_ids if universe_ids is not None \
+            else list(dmx_interface.universes.keys())
         for uid in master_universes:
             if uid in dmx_interface.universes:
                 universe_master = dmx_interface.get_universe_grandmaster(uid)
@@ -440,7 +444,7 @@ async def update_scene_with_current(
 async def delete_scene(
     scene_id: int,
     db: Session = Depends(get_db),
-    user: dict = Depends(get_current_user)
+    user: dict = Depends(require_scene_access())
 ):
     """Delete a scene."""
     scene = db.query(Scene).filter(Scene.id == scene_id).first()
@@ -460,9 +464,19 @@ async def apply_fade(
 ):
     """Apply a fade transition to target values."""
     if duration_ms <= 0:
-        # Instant transition
+        # Instant transition. Written as is, like a fade: set_channels() would
+        # treat a grouped channel as a user moving its group, and change it.
         for uid, channels in target_values.items():
-            dmx_interface.set_channels(uid, channels)
+            dmx_interface.set_channels_silent(uid, channels)
+            for channel, value in channels.items():
+                dmx_interface.send_midi_channel_value(uid, channel, value)
+            await manager.broadcast({
+                "type": "values",
+                "data": {
+                    "universe_id": uid,
+                    "values": dmx_interface.get_all_values(uid)
+                }
+            })
         return
 
     # Get current values
@@ -513,7 +527,7 @@ async def recall_scene(
     scene_id: int,
     options: Optional[RecallOptions] = None,
     db: Session = Depends(get_db),
-    user: dict = Depends(get_current_user)
+    user: dict = Depends(require_scene_access())
 ):
     """Recall a scene and apply its values."""
     scene = db.query(Scene).options(
@@ -587,9 +601,7 @@ async def recall_scene(
 
     # Apply transition
     if transition_type == "instant" or duration <= 0:
-        for uid, channels in filtered_values.items():
-            if channels:  # Only apply if there are channels to set
-                dmx_interface.set_channels(uid, channels)
+        await apply_fade(filtered_values, 0)
     elif transition_type == "fade":
         await apply_fade(filtered_values, duration, crossfade=False)
     elif transition_type == "crossfade":
@@ -638,8 +650,10 @@ async def recall_scene(
                     if group.mode == "color_mixer":
                         dmx_interface._apply_group(gv.group_id, gv.master_value)
 
-                # If physical master, set the channel but skip group member application
-                if group.master_universe and group.master_channel:
+                # If physical master, set the channel but skip group member application.
+                # The scene's own value wins when it stores that channel too.
+                if group.master_universe and group.master_channel \
+                        and group.master_channel not in target_values.get(group.master_universe, {}):
                     dmx_interface.set_channel(group.master_universe, group.master_channel, gv.master_value, source="scene_recall", _from_group=True)
                 # For virtual masters, we've already updated the runtime value above
         db.commit()

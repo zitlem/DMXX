@@ -54,6 +54,7 @@ Edit `config.json` to configure:
 | `password` | Login password |
 | `secret_key` | JWT signing key (change in production) |
 | `ip_whitelist` | IPs that bypass authentication (e.g., `["192.168.1.*"]`) |
+| `trusted_proxies` | Proxies whose `X-Forwarded-For` header is believed (default: this machine only) |
 | `host` | Bind address |
 | `port` | Server port |
 

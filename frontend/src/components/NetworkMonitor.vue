@@ -286,6 +286,7 @@ import { onBeforeRouteLeave } from 'vue-router'
 import { useAuthStore } from '../stores/auth.js'
 import { useDmxStore } from '../stores/dmx.js'
 import { apiFetch } from '../lib/api.js'
+import { openSocket } from '../websocket.js'
 
 const authStore = useAuthStore()
 const dmxStore = useDmxStore()
@@ -398,8 +399,7 @@ function connectWebSocket() {
     return
   }
 
-  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-  ws = new WebSocket(`${protocol}//${window.location.host}/api/monitor/ws`)
+  ws = openSocket('/api/monitor/ws')
 
   ws.onopen = () => {
   }

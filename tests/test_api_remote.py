@@ -2,6 +2,7 @@
 import pytest
 
 from backend.api import remote as remote_api
+from backend.api import scenes as scenes_api
 from backend.database import Group, Scene, SceneGroupValue, SceneValue, TriggerToken, Universe
 from backend.dmx_interface import DMXInterface, DMXUniverse
 
@@ -11,6 +12,7 @@ def interface(monkeypatch):
     dmx = DMXInterface()
     dmx.universes[1] = DMXUniverse(1)
     monkeypatch.setattr(remote_api, "dmx_interface", dmx)
+    monkeypatch.setattr(scenes_api, "dmx_interface", dmx)  # apply_fade
     return dmx
 
 
@@ -203,6 +205,18 @@ def test_scene_trigger_skips_input_controlled_channels(client, scene, interface,
     client.get(f"/api/remote/scene/{scene.id}?token={token}")
 
     assert interface.get_channel(1, 1) == 0
+
+
+def test_scene_trigger_keeps_a_master_channel_the_scene_stores(
+        client, scene, group, interface, db_session):
+    group.master_universe, group.master_channel = 1, 1
+    db_session.add(SceneGroupValue(scene_id=scene.id, group_id=group.id,
+                                   master_value=90))
+    db_session.commit()
+    token = make_token(client, token_type="scene", scene_id=scene.id)["token"]
+
+    client.get(f"/api/remote/scene/{scene.id}?token={token}")
+    assert interface.get_channel(1, 1) == 200
 
 
 def test_scene_trigger_restores_group_master_values(client, scene, group,

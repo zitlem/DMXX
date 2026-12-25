@@ -17,7 +17,7 @@ import os
 
 from .database import init_db, get_db, Universe, ChannelMapping, Group, UniverseOutput
 from .dmx_interface import dmx_interface
-from .auth import get_current_user
+from .auth import authenticate_websocket, get_current_user, ws_subprotocol
 from .websocket_manager import manager
 
 # Import API routers
@@ -76,13 +76,15 @@ async def _recall_scene_from_midi(scene_id: int, velocity: int):
             dmx_interface.set_channel(sv.universe_id, sv.channel, sv.value, source="midi_scene",
                                       _from_group=bool(scene.group_values))
 
+        scene_channels = {(sv.universe_id, sv.channel) for sv in scene.values}
         for gv in scene.group_values:
             group = db.query(Group).filter(Group.id == gv.group_id).first()
             if not group:
                 continue
             group.master_value = gv.master_value
             dmx_interface.restore_group_level(gv.group_id, gv.master_value)
-            if group.master_universe and group.master_channel:
+            if group.master_universe and group.master_channel \
+                    and (group.master_universe, group.master_channel) not in scene_channels:
                 dmx_interface.set_channel(group.master_universe, group.master_channel, gv.master_value,
                                           source="midi_scene", _from_group=True)
         db.commit()
@@ -315,9 +317,10 @@ app.include_router(midi_router, prefix="/api/midi", tags=["MIDI Control"])
 
 
 @app.websocket("/ws")
-async def websocket_endpoint(websocket: WebSocket):
+async def websocket_endpoint(websocket: WebSocket, db: Session = Depends(get_db)):
     """
-    WebSocket endpoint for real-time DMX updates.
+    WebSocket endpoint for real-time DMX updates. Needs a signed-in client:
+    offer the subprotocols ["dmxx", <token>], or connect from a profile's IP.
 
     Messages from client:
     - {"type": "subscribe", "universes": [1, 2, 3]} - Subscribe to specific universes
@@ -330,7 +333,9 @@ async def websocket_endpoint(websocket: WebSocket):
     - {"type": "blackout", "data": {"active": true}}
     - {"type": "values", "data": {"universe_id": 1, "values": [...]}}
     """
-    client_id = await manager.connect(websocket)
+    if not await authenticate_websocket(websocket, db):
+        return
+    client_id = await manager.connect(websocket, ws_subprotocol(websocket))
 
     try:
         # Send client their ID so they can identify their own messages
@@ -512,8 +517,10 @@ if os.path.exists(FRONTEND_DIR):
     @app.get("/{full_path:path}")
     async def serve_frontend(full_path: str):
         """Serve the Vue.js frontend."""
-        file_path = os.path.join(FRONTEND_DIR, full_path)
-        if os.path.isfile(file_path):
+        # full_path is whatever the client sent, including ../ and absolute paths
+        root = os.path.realpath(FRONTEND_DIR)
+        file_path = os.path.realpath(os.path.join(root, full_path))
+        if file_path.startswith(root + os.sep) and os.path.isfile(file_path):
             return FileResponse(file_path)
         return FileResponse(os.path.join(FRONTEND_DIR, "index.html"))
 

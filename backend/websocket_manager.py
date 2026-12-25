@@ -2,7 +2,7 @@
 import asyncio
 import logging
 import uuid
-from typing import Dict, Set
+from typing import Dict, Optional, Set
 from fastapi import WebSocket
 
 logger = logging.getLogger(__name__)
@@ -15,8 +15,8 @@ class ConnectionManager:
         self.active_connections: Set[WebSocket] = set()
         self.client_ids: Dict[WebSocket, str] = {}  # Track client IDs for source tracking
 
-    async def connect(self, websocket: WebSocket) -> str:
-        await websocket.accept()
+    async def connect(self, websocket: WebSocket, subprotocol: Optional[str] = None) -> str:
+        await websocket.accept(subprotocol=subprotocol)
         self.active_connections.add(websocket)
         client_id = str(uuid.uuid4())[:8]  # Short unique ID for this client
         self.client_ids[websocket] = client_id

@@ -7,7 +7,7 @@ from ..database import get_db, Profile
 from ..auth import (
     authenticate_user, create_access_token, create_profile_token,
     add_ip_to_whitelist, remove_ip_from_whitelist, get_whitelist,
-    get_current_user, get_client_ip, optional_auth, require_admin, verify_password
+    get_client_ip, optional_auth, require_admin, verify_password
 )
 from ..config import AVAILABLE_PAGES
 
@@ -93,9 +93,9 @@ async def auth_status(
 @router.get("/whitelist")
 async def list_whitelist(
     db: Session = Depends(get_db),
-    user: dict = Depends(get_current_user)
+    user: dict = Depends(require_admin())
 ):
-    """Get all whitelisted IP addresses."""
+    """Get all whitelisted IP addresses (admin only)."""
     return {"whitelist": get_whitelist(db)}
 
 
@@ -103,9 +103,9 @@ async def list_whitelist(
 async def add_whitelist(
     request: IPRequest,
     db: Session = Depends(get_db),
-    user: dict = Depends(get_current_user)
+    user: dict = Depends(require_admin())
 ):
-    """Add an IP address to the whitelist."""
+    """Add an IP address to the whitelist (admin only)."""
     success = add_ip_to_whitelist(request.ip_address, db)
     if not success:
         raise HTTPException(
@@ -119,9 +119,9 @@ async def add_whitelist(
 async def remove_whitelist(
     ip_address: str,
     db: Session = Depends(get_db),
-    user: dict = Depends(get_current_user)
+    user: dict = Depends(require_admin())
 ):
-    """Remove an IP address from the whitelist."""
+    """Remove an IP address from the whitelist (admin only)."""
     success = remove_ip_from_whitelist(ip_address, db)
     if not success:
         raise HTTPException(

@@ -1,9 +1,12 @@
 """API tests for the help documentation and network monitor endpoints."""
 import pytest
 
+from starlette.websockets import WebSocketDisconnect
+
 from backend.api import help as help_api
 from backend.api import monitor as monitor_api
 from backend.network_monitor import NetworkMonitor
+from backend.database import IPWhitelist, get_db
 
 
 # ---------------------------------------------------------------------------
@@ -128,14 +131,27 @@ def test_start_endpoint_reports_failure(monitor_client, network_monitor,
 # Monitor WebSocket
 # ---------------------------------------------------------------------------
 @pytest.fixture
-def monitor_ws_client(network_monitor):
-    """A plain app exposing only the monitor router (no auth on /ws)."""
+def monitor_ws_client(network_monitor, db_session):
+    """A plain app exposing only the monitor router, from a whitelisted IP."""
     from fastapi import FastAPI
     from fastapi.testclient import TestClient
 
     app = FastAPI()
     app.include_router(monitor_api.router, prefix="/api/monitor")
+    app.dependency_overrides[get_db] = lambda: db_session
+    # TestClient gives a WebSocket no client address
+    db_session.add(IPWhitelist(ip_address="unknown"))
+    db_session.commit()
     return TestClient(app)
+
+
+def test_websocket_refuses_an_unknown_client(monitor_ws_client, db_session):
+    db_session.query(IPWhitelist).delete()
+    db_session.commit()
+
+    with pytest.raises(WebSocketDisconnect):
+        with monitor_ws_client.websocket_connect("/api/monitor/ws"):
+            pass
 
 
 def test_websocket_sends_the_current_state_on_connect(monitor_ws_client,

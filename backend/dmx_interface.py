@@ -19,8 +19,8 @@ def is_valid_write(channel: int, value: int) -> bool:
     """Whether a (channel, value) pair is addressable DMX.
 
     DMXUniverse silently ignores out-of-range writes; the interface checks the
-    same bounds up front so that its own bookkeeping (local values, blackout
-    staging) never indexes outside the 512-channel frame. Untrusted callers -
+    same bounds up front so that its own bookkeeping of
+    local values never indexes outside the 512-channel frame. Untrusted callers -
     notably the WebSocket API - reach set_channel*() directly.
     """
     return isinstance(channel, int) and isinstance(value, int) \
@@ -76,7 +76,6 @@ class DMXInterface:
         self._running = False
         self._callbacks: List[Callable] = []
         self._blackout_active = False
-        self._pre_blackout_values: Dict[int, List[int]] = {}
         self._input_bypass_active = False  # Global input bypass (temporary)
         # Throttle input broadcasts to prevent WebSocket flooding
         self._last_input_broadcast: Dict[int, float] = {}
@@ -381,7 +380,7 @@ class DMXInterface:
         Channels outside the range keep their local (fader) values.
         """
         universe = self.get_universe(universe_id)
-        if not universe or self._blackout_active:
+        if not universe:
             return
 
         # Get channel range from passthrough config
@@ -429,9 +428,6 @@ class DMXInterface:
         - Channels outside input range are left for manual control
         - Mapped destination channels are protected from unmapped passthrough
         """
-        if self._blackout_active:
-            return
-
         # Get input channel range - used for unmapped passthrough only
         config = self._passthrough_config.get(src_universe_id, {})
         channel_start = config.get("channel_start", 1)
@@ -991,13 +987,6 @@ class DMXInterface:
                          f"channel {channel}, value {value}")
             return
 
-        if self._blackout_active:
-            # Store the value but don't output it
-            if universe_id in self.universes:
-                self._pre_blackout_values.setdefault(universe_id, self.universes[universe_id].get_all())
-                self._pre_blackout_values[universe_id][channel - 1] = value
-            return
-
         # Skip if channel is parked (parked channels ignore all input)
         if self.is_channel_parked(universe_id, channel):
             # Notify with parked value so frontend fader snaps back
@@ -1113,27 +1102,22 @@ class DMXInterface:
                     self._local_values[universe_id][channel - 1] = value
 
             for channel, value in regular_channels.items():
-                if self._blackout_active:
-                    self._pre_blackout_values.setdefault(universe_id, universe.get_all())
-                    self._pre_blackout_values[universe_id][channel - 1] = value
-                else:
-                    universe.set_channel(channel, value)
-                    self._channel_sources.setdefault(universe_id, {})[channel] = source
+                universe.set_channel(channel, value)
+                self._channel_sources.setdefault(universe_id, {})[channel] = source
 
-            if not self._blackout_active:
-                self._send_universe(universe_id)
-                for channel, value in regular_channels.items():
-                    self._notify_callbacks(universe_id, channel, value, source)
+            self._send_universe(universe_id)
+            for channel, value in regular_channels.items():
+                self._notify_callbacks(universe_id, channel, value, source)
 
-                # Check if any regular channels are group masters and trigger them
-                for channel, value in regular_channels.items():
-                    group_ids = self._master_to_groups.get((universe_id, channel), [])
-                    for group_id in group_ids:
-                        if group_id in self._groups:
-                            self._groups[group_id]["master_value"] = value
-                        self._apply_group(group_id, value)
-                        # Broadcast so Groups.vue updates
-                        asyncio.create_task(ws_manager.broadcast_group_value_changed(group_id, value))
+            # Check if any regular channels are group masters and trigger them
+            for channel, value in regular_channels.items():
+                group_ids = self._master_to_groups.get((universe_id, channel), [])
+                for group_id in group_ids:
+                    if group_id in self._groups:
+                        self._groups[group_id]["master_value"] = value
+                    self._apply_group(group_id, value)
+                    # Broadcast so Groups.vue updates
+                    asyncio.create_task(ws_manager.broadcast_group_value_changed(group_id, value))
 
         # Process group updates
         for group_id, (group, new_master, _) in groups_to_update.items():
@@ -1146,7 +1130,7 @@ class DMXInterface:
             # If physical master, update that channel too
             if group.get("master_universe") and group.get("master_channel"):
                 master_universe = self.get_universe(group["master_universe"])
-                if master_universe and not self._blackout_active:
+                if master_universe:
                     master_universe.set_channel(group["master_channel"], new_master)
                     self._send_universe(group["master_universe"])
                     self._channel_sources.setdefault(group["master_universe"], {})[group["master_channel"]] = "group_reverse"
@@ -1171,16 +1155,11 @@ class DMXInterface:
                     self._local_values[universe_id][channel - 1] = value
 
             for channel, value in values.items():
-                if self._blackout_active:
-                    self._pre_blackout_values.setdefault(universe_id, universe.get_all())
-                    self._pre_blackout_values[universe_id][channel - 1] = value
-                else:
-                    universe.set_channel(channel, value)
-                    self._channel_sources.setdefault(universe_id, {})[channel] = source
+                universe.set_channel(channel, value)
+                self._channel_sources.setdefault(universe_id, {})[channel] = source
 
-            if not self._blackout_active:
-                self._send_universe(universe_id)
-                # NO callbacks - caller will handle bulk notification
+            self._send_universe(universe_id)
+            # NO callbacks - caller will handle bulk notification
 
     def get_channel(self, universe_id: int, channel: int) -> int:
         """Get a channel value."""
@@ -1198,7 +1177,7 @@ class DMXInterface:
 
     def get_scaled_values(self, universe_id: int) -> List[int]:
         """Get all channel values with overrides and grandmaster scaling applied (actual output)."""
-        values = self.get_all_values(universe_id)
+        values = self._visible_levels(universe_id)
         values_with_overrides = self._apply_channel_overrides(values, universe_id)
         return self._apply_grandmaster_scaling(values_with_overrides, universe_id)
 
@@ -1218,29 +1197,26 @@ class DMXInterface:
         return self._local_values.get(universe_id, [0] * 512).copy()
 
     def blackout(self) -> None:
-        """Activate global blackout."""
-        self._blackout_active = True
-        self._pre_blackout_values = {}
+        """Activate global blackout.
 
-        for universe_id, universe in self.universes.items():
-            self._pre_blackout_values[universe_id] = universe.get_all()
-            universe.blackout()
+        Blackout only masks the output. The levels underneath stay live, so
+        faders, scenes and desk input keep working and show on release.
+        """
+        self._blackout_active = True
+
+        for universe_id in self.universes:
             self._send_universe(universe_id)
 
         self._notify_blackout(True)
         self._send_midi_blackout_feedback(True)
 
     def release_blackout(self) -> None:
-        """Release global blackout and restore previous values."""
+        """Release global blackout and send the current levels."""
         self._blackout_active = False
 
-        for universe_id, values in self._pre_blackout_values.items():
-            universe = self.get_universe(universe_id)
-            if universe:
-                universe.set_all(values)
-                self._send_universe(universe_id)
+        for universe_id in self.universes:
+            self._send_universe(universe_id)
 
-        self._pre_blackout_values = {}
         self._notify_blackout(False)
         self._send_midi_blackout_feedback(False)
 
@@ -1342,6 +1318,12 @@ class DMXInterface:
             "universes": dict(self._universe_grandmasters)
         }
 
+    def _visible_levels(self, universe_id: int) -> List[int]:
+        """Channel levels as the output sees them: all zero during blackout."""
+        if self._blackout_active:
+            return [0] * 512
+        return self.get_all_values(universe_id)
+
     def _apply_channel_overrides(self, channels: List[int], universe_id: int) -> List[int]:
         """Apply park and highlight overrides before grandmaster scaling.
 
@@ -1391,7 +1373,7 @@ class DMXInterface:
         universe.active = True
 
         # Apply park/highlight overrides
-        channels_with_overrides = self._apply_channel_overrides(universe.channels, universe_id)
+        channels_with_overrides = self._apply_channel_overrides(self._visible_levels(universe_id), universe_id)
 
         # DEBUG: Log if highlight or park is active
         if self._highlight_active:
@@ -2423,9 +2405,6 @@ class DMXInterface:
 
         Uses HTP merge with local fader values.
         """
-        if self._blackout_active:
-            return
-
         # For direct mode, apply to universe 1 (or first available universe)
         if not self.universes:
             return
@@ -2464,9 +2443,6 @@ class DMXInterface:
         MIDI input channels are treated as source channels that get mapped
         to output channels via the /mapping configuration.
         """
-        if self._blackout_active:
-            return
-
         # Build values array with only changed channels
         midi_values = self._midi_input_values
 

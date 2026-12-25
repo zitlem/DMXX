@@ -5,7 +5,8 @@ import json
 import os
 from datetime import datetime, timedelta
 from typing import Optional
-from fastapi import Depends, HTTPException, Request, status
+from fastapi import Depends, HTTPException, Request, WebSocket, status
+from fastapi.requests import HTTPConnection
 from fastapi.security import HTTPBearer, HTTPAuthorizationCredentials
 from jose import JWTError, jwt
 from sqlalchemy.orm import Session
@@ -106,13 +107,27 @@ def is_ip_whitelisted(ip_address: str, db: Session) -> bool:
     return False
 
 
-def get_client_ip(request: Request) -> str:
-    """Get the client's IP address from the request."""
-    # Check for forwarded IP (behind proxy)
-    forwarded = request.headers.get("X-Forwarded-For")
-    if forwarded:
-        return forwarded.split(",")[0].strip()
-    return request.client.host if request.client else "unknown"
+def get_client_ip(request: HTTPConnection) -> str:
+    """Get the client's IP address from the request.
+
+    X-Forwarded-For is only believed when the connection comes from a trusted
+    proxy (config "trusted_proxies", default this machine). An IP address can
+    sign a client in, so anyone else could otherwise claim to be any address.
+    """
+    peer = request.client.host if request.client else "unknown"
+    trusted = load_config().get("trusted_proxies", ["127.0.0.1", "::1"])
+
+    def is_trusted(ip: str) -> bool:
+        return any(ip_matches(ip, entry) for entry in trusted)
+
+    if not is_trusted(peer):
+        return peer
+    # Each proxy appends the address it saw, so read from the right.
+    forwarded = [ip.strip() for ip in request.headers.get("X-Forwarded-For", "").split(",")]
+    for ip in reversed(forwarded):
+        if ip and not is_trusted(ip):
+            return ip
+    return peer
 
 
 def ip_matches(client_ip: str, pattern: str) -> bool:
@@ -147,21 +162,14 @@ def get_profile_by_ip(client_ip: str, db: Session) -> Optional[Profile]:
     return None
 
 
-async def get_current_user(
-    request: Request,
-    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
-    db: Session = Depends(get_db)
-) -> dict:
+def find_user(client_ip: str, token: Optional[str], db: Session) -> Optional[dict]:
     """
-    Authenticate the current user.
-    Returns user info if authenticated, raises HTTPException otherwise.
+    Work out who a client is from its token or IP address, or None.
     Priority: 1) JWT token (explicit login), 2) Profile IP match, 3) Old IP whitelist (legacy)
     """
-    client_ip = get_client_ip(request)
-
     # Check for JWT token FIRST - explicit login takes priority over IP matching
-    if credentials:
-        payload = verify_token(credentials.credentials)
+    if token:
+        payload = verify_token(token)
         if payload:
             return {
                 "authenticated": True,
@@ -171,6 +179,7 @@ async def get_current_user(
                 "profile_name": payload.get("profile_name", "Unknown"),
                 "allowed_pages": payload.get("allowed_pages", []),
                 "allowed_grids": payload.get("allowed_grids"),
+                "allowed_scenes": payload.get("allowed_scenes"),
                 "is_admin": payload.get("is_admin", False),
                 "can_park": payload.get("can_park", True),
                 "can_highlight": payload.get("can_highlight", True),
@@ -188,6 +197,7 @@ async def get_current_user(
             "profile_name": ip_profile.name,
             "allowed_pages": ip_profile.allowed_pages,
             "allowed_grids": ip_profile.allowed_grids,
+            "allowed_scenes": ip_profile.allowed_scenes,
             "is_admin": ip_profile.is_admin,
             "can_park": ip_profile.can_park if ip_profile.can_park is not None else True,
             "can_highlight": ip_profile.can_highlight if ip_profile.can_highlight is not None else True,
@@ -204,17 +214,73 @@ async def get_current_user(
             "profile_name": "Admin",
             "allowed_pages": ["faders", "scenes", "fixtures", "patch", "io", "groups", "settings"],
             "allowed_grids": None,  # null = all grids (admin has full access)
+            "allowed_scenes": None,
             "is_admin": True,
             "can_park": True,
             "can_highlight": True,
             "can_bypass": True
         }
 
+    return None
+
+
+async def get_current_user(
+    request: Request,
+    credentials: Optional[HTTPAuthorizationCredentials] = Depends(security),
+    db: Session = Depends(get_db)
+) -> dict:
+    """
+    Authenticate the current user.
+    Returns user info if authenticated, raises HTTPException otherwise.
+    """
+    user = find_user(get_client_ip(request), credentials.credentials if credentials else None, db)
+    if user:
+        return user
+
     raise HTTPException(
         status_code=status.HTTP_401_UNAUTHORIZED,
         detail="Not authenticated",
         headers={"WWW-Authenticate": "Bearer"},
     )
+
+
+# Browsers cannot set headers on a WebSocket, so the token travels as a second
+# subprotocol after this one. A query string would end up in the access log.
+WS_PROTOCOL = "dmxx"
+
+
+async def authenticate_websocket(websocket: WebSocket, db: Session) -> Optional[dict]:
+    """Identify a WebSocket client, or refuse the connection and return None."""
+    offered = websocket.scope.get("subprotocols", [])
+    token = offered[1] if len(offered) > 1 and offered[0] == WS_PROTOCOL else None
+    user = find_user(get_client_ip(websocket), token, db)
+    db.close()  # do not hold a database connection for the life of the socket
+    if user is None:
+        await websocket.close(code=status.WS_1008_POLICY_VIOLATION)
+    return user
+
+
+def ws_subprotocol(websocket: WebSocket) -> Optional[str]:
+    """The subprotocol to accept with: ours if offered, otherwise none."""
+    return WS_PROTOCOL if WS_PROTOCOL in websocket.scope.get("subprotocols", []) else None
+
+
+def can_use_scene(user: dict, scene_id: int) -> bool:
+    """Whether a profile may use a scene. Admins and an empty list mean all."""
+    allowed = user.get("allowed_scenes")
+    return bool(user.get("is_admin") or not allowed or scene_id in allowed)
+
+
+def require_scene_access():
+    """Dependency for routes with a scene_id: the profile must be allowed it."""
+    async def check_scene(scene_id: int, user: dict = Depends(get_current_user)):
+        if not can_use_scene(user, scene_id):
+            raise HTTPException(
+                status_code=status.HTTP_403_FORBIDDEN,
+                detail="Access denied to this scene"
+            )
+        return user
+    return check_scene
 
 
 async def optional_auth(

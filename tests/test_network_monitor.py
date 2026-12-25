@@ -23,7 +23,7 @@ class FakeWebSocket:
         self.accepted = False
         self.fail = fail
 
-    async def accept(self):
+    async def accept(self, subprotocol=None):
         self.accepted = True
 
     async def send_json(self, message):

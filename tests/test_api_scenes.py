@@ -261,10 +261,23 @@ def test_save_can_include_universe_masters(client, interface):
         body["master_values"]
 
 
-def test_universe_masters_need_an_explicit_universe_selection(client):
+def test_universe_masters_cover_every_universe_by_default(client, interface):
+    interface.set_universe_grandmaster(2, 66)
     body = client.post("/api/scenes/save", json={
         "name": "UM", "include_universe_masters": True}).json()
-    assert body["master_values"] == []
+    saved = {mv["universe_id"]: mv["value"] for mv in body["master_values"]}
+    assert saved == {1: 255, 2: 66}
+
+    body = client.post(f"/api/scenes/update-current/{body['id']}",
+                       json={"include_universe_masters": True}).json()
+    assert {mv["universe_id"] for mv in body["master_values"]} == {1, 2}
+
+
+def test_save_during_blackout_stores_the_real_levels(client, interface):
+    interface.set_channel(1, 1, 180)
+    interface.blackout()
+    body = client.post("/api/scenes/save", json={"name": "Dark"}).json()
+    assert {"universe_id": 1, "channel": 1, "value": 180} in body["values"]
 
 
 # ---------------------------------------------------------------------------
@@ -503,6 +516,60 @@ def test_recall_writes_a_physical_master_channel(client, db_session, interface):
 
     client.post(f"/api/scenes/recall/{scene.id}")
     assert interface.get_channel(1, 10) == 145
+
+
+def test_recall_keeps_a_master_channel_the_scene_stores(client, db_session,
+                                                         interface):
+    scene = add_scene(db_session, "Look", values=[(1, 57, 40)])
+    group = Group(name="Choir", mode="follow", master_universe=1,
+                  master_channel=57, enabled=True)
+    db_session.add(group)
+    db_session.commit()
+    db_session.add(SceneGroupValue(scene_id=scene.id, group_id=group.id,
+                                   master_value=200))
+    db_session.commit()
+
+    client.post(f"/api/scenes/recall/{scene.id}")
+    assert interface.get_channel(1, 57) == 40
+
+
+def test_instant_recall_writes_grouped_channels_as_stored(client, db_session,
+                                                          interface):
+    def group(group_id, *members):
+        return {"id": group_id, "name": f"G{group_id}", "mode": "proportional",
+                "master_universe": None, "master_channel": None,
+                "master_value": 0, "enabled": True,
+                "members": [{"universe_id": 1, "channel": ch, "base_value": base}
+                            for ch, base in members]}
+
+    # 1 and 2 share a group at a ratio it could not produce; 3 is in both
+    interface.load_groups([group(1, (1, 255), (2, 128), (3, 255)),
+                           group(2, (3, 255))])
+    scene = add_scene(db_session, "Look",
+                      values=[(1, 1, 50), (1, 2, 200), (1, 3, 90)])
+
+    client.post(f"/api/scenes/recall/{scene.id}")
+    assert interface.get_all_values(1)[:3] == [50, 200, 90]
+
+
+@pytest.mark.parametrize("method,path", [
+    ("GET", "/{}"), ("PUT", "/update/{}"), ("POST", "/update-current/{}"),
+    ("POST", "/recall/{}"), ("DELETE", "/{}")])
+def test_a_scene_off_the_list_is_refused(make_app, interface, db_session,
+                                         method, path):
+    hidden = add_scene(db_session, "Hidden", values=[(1, 1, 200)])
+    allowed = add_scene(db_session, "Allowed")
+    client = make_app(scenes_api.router, prefix="/api/scenes",
+                      user={"is_admin": False, "allowed_scenes": [allowed.id]})
+
+    def call(scene_id):
+        body = {"json": {}} if method in ("PUT", "POST") else {}
+        return client.request(method, "/api/scenes" + path.format(scene_id),
+                              **body).status_code
+
+    assert call(hidden.id) == 403
+    assert interface.get_channel(1, 1) == 0
+    assert call(allowed.id) == 200
 
 
 def test_recall_restores_colour_state(client, db_session, interface):

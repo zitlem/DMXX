@@ -172,27 +172,48 @@ def test_get_universe_returns_the_instance(dmx1):
 # ---------------------------------------------------------------------------
 # Blackout
 # ---------------------------------------------------------------------------
-def test_blackout_zeroes_all_universes(dmx12):
+def test_blackout_zeroes_the_output_of_all_universes(dmx12):
     dmx12.set_channel(1, 1, 200)
     dmx12.set_channel(2, 5, 100)
 
     dmx12.blackout()
 
     assert dmx12.is_blackout_active() is True
-    assert dmx12.get_all_values(1) == [0] * 512
-    assert dmx12.get_all_values(2) == [0] * 512
+    assert dmx12.get_scaled_values(1) == [0] * 512
+    assert dmx12.get_scaled_values(2) == [0] * 512
 
 
-def test_release_blackout_restores_previous_values(dmx12):
+def test_blackout_sends_zeros_and_release_sends_the_levels(dmx1, monkeypatch):
+    sent = []
+
+    class Output:
+        running = True
+
+        def send_dmx(self, channels):
+            sent.append(list(channels))
+
+    dmx1.outputs[1] = [Output()]
+    monkeypatch.setattr("asyncio.create_task", lambda _: None)
+
+    dmx1.set_channel(1, 1, 200)
+    dmx1.blackout()
+    dmx1.set_channel(1, 2, 90)
+    dmx1.release_blackout()
+
+    assert [frame[:2] for frame in sent] == [[200, 0], [0, 0], [0, 0], [200, 90]]
+
+
+def test_blackout_keeps_the_levels_underneath(dmx12):
     dmx12.set_channel(1, 1, 200)
     dmx12.set_channel(2, 5, 100)
 
     dmx12.blackout()
+    assert dmx12.get_channel(1, 1) == 200  # what a scene saved now would store
     dmx12.release_blackout()
 
     assert dmx12.is_blackout_active() is False
-    assert dmx12.get_channel(1, 1) == 200
-    assert dmx12.get_channel(2, 5) == 100
+    assert dmx12.get_scaled_values(1)[0] == 200
+    assert dmx12.get_scaled_values(2)[4] == 100
 
 
 def test_blackout_notifies_callbacks(dmx1, events):
@@ -202,45 +223,45 @@ def test_blackout_notifies_callbacks(dmx1, events):
     assert blackout_events == [{"active": True}, {"active": False}]
 
 
-def test_set_channel_during_blackout_is_staged_not_output(dmx1):
+@pytest.mark.parametrize("write", [
+    lambda dmx: dmx.set_channel(1, 3, 111),
+    lambda dmx: dmx.set_channels(1, {3: 111}),
+    lambda dmx: dmx.set_channels_silent(1, {3: 111}),
+])
+def test_writes_during_blackout_show_on_release(dmx1, write):
     dmx1.blackout()
-    dmx1.set_channel(1, 3, 111)
-
-    assert dmx1.get_channel(1, 3) == 0  # output stays dark
-    dmx1.release_blackout()
-    assert dmx1.get_channel(1, 3) == 111  # staged value applied on release
-
-
-def test_set_channels_during_blackout_is_staged(dmx1):
-    dmx1.blackout()
-    dmx1.set_channels(1, {2: 50, 3: 60})
-    assert dmx1.get_all_values(1) == [0] * 512
+    write(dmx1)
+    assert dmx1.get_scaled_values(1) == [0] * 512
 
     dmx1.release_blackout()
-    assert dmx1.get_channel(1, 2) == 50
-    assert dmx1.get_channel(1, 3) == 60
+    assert dmx1.get_scaled_values(1)[2] == 111
 
 
-def test_set_channels_silent_during_blackout_is_staged(dmx1):
+def test_a_group_moved_during_blackout_stays_dark(dmx1):
+    dmx1.load_groups([{
+        "id": 1, "name": "Wash", "mode": "proportional", "enabled": True,
+        "master_universe": None, "master_channel": None,
+        "members": [{"universe_id": 1, "channel": 4, "base_value": 255}]}])
     dmx1.blackout()
-    dmx1.set_channels_silent(1, {9: 90})
+    dmx1.apply_group_direct(1, 128)
+    assert dmx1.get_scaled_values(1) == [0] * 512
+
     dmx1.release_blackout()
-    assert dmx1.get_channel(1, 9) == 90
+    assert dmx1.get_scaled_values(1)[3] == 128
 
 
-def test_set_channel_during_blackout_emits_no_channel_change(dmx1, events):
+def test_a_parked_channel_stays_lit_during_blackout(dmx1):
+    dmx1.park_channel(1, 7, 60)
     dmx1.blackout()
-    events.clear()
-    dmx1.set_channel(1, 1, 100)
-    assert channel_events(events) == []
+    assert dmx1.get_scaled_values(1)[6] == 60
 
 
-def test_double_blackout_does_not_lose_staged_values(dmx1):
+def test_double_blackout_does_not_lose_the_levels(dmx1):
     dmx1.set_channel(1, 1, 77)
     dmx1.blackout()
-    dmx1.blackout()  # re-arming captures the (now zeroed) universe
+    dmx1.blackout()
     dmx1.release_blackout()
-    assert dmx1.get_channel(1, 1) == 0
+    assert dmx1.get_scaled_values(1)[0] == 77
 
 
 def test_release_without_blackout_is_safe(dmx1):

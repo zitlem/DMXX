@@ -172,7 +172,21 @@ def test_get_client_ip_from_the_socket():
     assert auth.get_client_ip(FakeRequest(ip="10.0.0.9")) == "10.0.0.9"
 
 
-def test_get_client_ip_prefers_the_forwarded_header():
+def test_get_client_ip_ignores_a_forged_forwarded_header():
+    request = FakeRequest(ip="10.0.0.9", headers={"X-Forwarded-For": "10.0.0.1"})
+    assert auth.get_client_ip(request) == "10.0.0.9"
+
+
+def test_get_client_ip_believes_a_local_proxy():
+    request = FakeRequest(ip="127.0.0.1",
+                          headers={"X-Forwarded-For": "10.0.0.1, 203.0.113.5"})
+    # The proxy appended the last entry; the first is the client's own claim
+    assert auth.get_client_ip(request) == "203.0.113.5"
+
+
+def test_get_client_ip_believes_a_configured_proxy(monkeypatch):
+    monkeypatch.setattr(auth, "load_config",
+                        lambda: {"trusted_proxies": ["10.0.0.*"]})
     request = FakeRequest(ip="10.0.0.9",
                           headers={"X-Forwarded-For": "203.0.113.5, 10.0.0.1"})
     assert auth.get_client_ip(request) == "203.0.113.5"
@@ -468,3 +482,22 @@ async def test_a_neighbouring_subnet_is_not_authenticated(db_session, monkeypatc
 
     with pytest.raises(HTTPException):
         await auth.get_current_user(FakeRequest("192.168.11.50"), None, db_session)
+
+
+# ---------------------------------------------------------------------------
+# Allowed scenes
+# ---------------------------------------------------------------------------
+def test_allowed_scenes_come_from_a_token_and_from_an_ip_profile(db_session):
+    profile = make_profile(db_session, is_admin=False, allowed_scenes=[2],
+                           ip_addresses=["10.0.0.5"])
+
+    by_token = auth.find_user("10.0.0.9", auth.create_profile_token(profile), db_session)
+    by_ip = auth.find_user("10.0.0.5", None, db_session)
+
+    assert by_token["allowed_scenes"] == by_ip["allowed_scenes"] == [2]
+
+
+def test_find_user_without_a_match(db_session):
+    make_profile(db_session)
+    assert auth.find_user("10.0.0.9", None, db_session) is None
+    assert auth.find_user("10.0.0.9", "not-a-token", db_session) is None

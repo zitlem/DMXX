@@ -1,11 +1,13 @@
 """Tests for the application wiring: websocket protocol, blackout, callbacks."""
 import pytest
 from fastapi.testclient import TestClient
+from starlette.websockets import WebSocketDisconnect
 
 from backend import database as db_module
 from backend import main as main_module
-from backend.auth import get_current_user
-from backend.database import Scene, SceneValue, get_db
+from backend.auth import create_profile_token, get_current_user
+from backend.database import (
+    Group, IPWhitelist, Profile, Scene, SceneGroupValue, SceneValue, get_db)
 from backend.dmx_interface import DMXInterface, DMXUniverse
 from backend.websocket_manager import ConnectionManager
 
@@ -43,6 +45,10 @@ def client(interface, ws_manager, db_session):
 
     def _db():
         yield db_session
+
+    # Signs in /ws: TestClient gives a WebSocket no client address
+    db_session.add(IPWhitelist(ip_address="unknown"))
+    db_session.commit()
 
     app.dependency_overrides[get_current_user] = _user
     app.dependency_overrides[get_db] = _db
@@ -88,6 +94,33 @@ def test_connect_receives_a_client_id(client):
         message = ws.receive_json()
         assert message["type"] == "connected"
         assert len(message["data"]["client_id"]) == 8
+
+
+@pytest.fixture
+def stranger(client, db_session):
+    """A client whose IP address is not known to the server."""
+    db_session.query(IPWhitelist).delete()
+    db_session.commit()
+    return client
+
+
+@pytest.mark.parametrize("protocols", [None, ["dmxx"], ["dmxx", "bad-token"]])
+def test_the_live_connection_needs_a_sign_in(stranger, protocols):
+    with pytest.raises(WebSocketDisconnect):
+        with stranger.websocket_connect("/ws", subprotocols=protocols):
+            pass
+
+
+def test_the_live_connection_accepts_a_token(stranger, db_session):
+    profile = Profile(name="Tech", password="tech1234",
+                      allowed_pages=["faders"], is_admin=False)
+    db_session.add(profile)
+    db_session.commit()
+    token = create_profile_token(profile)
+
+    with stranger.websocket_connect("/ws", subprotocols=["dmxx", token]) as ws:
+        assert ws.accepted_subprotocol == "dmxx"
+        assert ws.receive_json()["type"] == "connected"
 
 
 def test_set_channel_message(client, interface):
@@ -294,6 +327,24 @@ async def test_midi_scene_recall_applies_scene_values(monkeypatch, db_session,
 
 
 @pytest.mark.asyncio
+async def test_midi_scene_recall_keeps_a_master_channel_the_scene_stores(
+        monkeypatch, db_session, interface, ws_manager):
+    group = Group(name="Choir", mode="follow", master_universe=1,
+                  master_channel=57, enabled=True)
+    scene = Scene(name="Look")
+    db_session.add_all([group, scene])
+    db_session.commit()
+    db_session.add_all([
+        SceneValue(scene_id=scene.id, universe_id=1, channel=57, value=40),
+        SceneGroupValue(scene_id=scene.id, group_id=group.id, master_value=200)])
+    db_session.commit()
+    monkeypatch.setattr(db_module, "get_db", lambda: iter([db_session]))
+
+    await main_module._recall_scene_from_midi(scene.id, 127)
+    assert interface.get_channel(1, 57) == 40
+
+
+@pytest.mark.asyncio
 async def test_midi_scene_recall_ignores_unknown_scenes(monkeypatch, db_session,
                                                         interface, ws_manager):
     monkeypatch.setattr(db_module, "get_db", lambda: iter([db_session]))
@@ -449,3 +500,19 @@ def test_out_of_range_value_does_not_drop_the_connection(client, interface):
         values = ws.receive_json()["data"]["values"]
 
     assert values[0] == 0
+
+
+# ---------------------------------------------------------------------------
+# Static files
+# ---------------------------------------------------------------------------
+@pytest.mark.parametrize("path", [
+    "/..%2f..%2fconfig.example.json", "/%2e%2e/%2e%2e/config.example.json",
+    "/..%2f..%2fbackend%2fmain.py", "//etc/hosts", "/%2fetc%2fhosts"])
+def test_files_outside_the_frontend_are_not_served(client, path):
+    response = client.get("http://testserver" + path)
+    assert response.status_code == 200
+    assert "<!DOCTYPE html>" in response.text  # the app page, not the file
+
+
+def test_files_inside_the_frontend_are_served(client):
+    assert "<svg" in client.get("/favicon.svg").text

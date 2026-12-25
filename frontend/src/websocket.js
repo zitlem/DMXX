@@ -1,5 +1,18 @@
 import { ref, reactive } from 'vue'
 
+/**
+ * Open a WebSocket to this server, signed in with the stored token.
+ *
+ * A browser cannot set headers on a WebSocket, so the token goes in the
+ * subprotocol list. Without one the server falls back to the client's IP.
+ */
+export function openSocket(path) {
+  const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
+  const url = `${protocol}//${window.location.host}${path}`
+  const token = localStorage.getItem('dmxx_token')
+  return token ? new WebSocket(url, ['dmxx', token]) : new WebSocket(url)
+}
+
 class WebSocketManager {
   constructor() {
     this.ws = null
@@ -24,6 +37,7 @@ class WebSocketManager {
         return
       }
       // Close stale connections that are stuck in CONNECTING or CLOSING states
+      this.ws.onclose = null  // its close must not touch the new connection
       try {
         this.ws.close()
       } catch (e) {
@@ -32,14 +46,12 @@ class WebSocketManager {
       this.ws = null
     }
 
-    const protocol = window.location.protocol === 'https:' ? 'wss:' : 'ws:'
-    const host = window.location.host
-    const url = `${protocol}//${host}/ws`
-
     try {
-      this.ws = new WebSocket(url)
+      this.ws = openSocket('/ws')
+      let opened = false
 
       this.ws.onopen = () => {
+        opened = true
         this.connected.value = true
         this.reconnectAttempts = 0  // Reset on successful connection
 
@@ -51,6 +63,8 @@ class WebSocketManager {
         this.connected.value = false
         this.ws = null
         this.scheduleReconnect()
+        // Never opened: the server is down, or it did not accept our sign-in
+        if (!opened) this.emit('connect_failed')
       }
 
       this.ws.onerror = (error) => {
@@ -81,6 +95,7 @@ class WebSocketManager {
       this.reconnectTimeout = null
     }
     if (this.ws) {
+      this.ws.onclose = null  // a wanted close must not schedule a reconnect
       this.ws.close()
       this.ws = null
     }
